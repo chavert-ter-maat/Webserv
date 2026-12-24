@@ -203,6 +203,9 @@ bool	Request::checkRequestValidity() const
 		return false;
 	if (_htmlVersion != "HTTP/1.0" && _headers.find("host") == _headers.end())
 		return false;
+	for (const auto &segment : _requestPath)
+		if (segment == "..")
+			return false;
 	return true;
 }
 

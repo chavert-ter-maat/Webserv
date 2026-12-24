@@ -18,20 +18,36 @@ Response::Response(std::shared_ptr<Request> request, std::list<ServerStruct> *co
 	_fileAccess(config), _finalPath(""), _cgi(nullptr), _complete(false), _port(port)
 {
 	int return_code = 0;
-	_finalPath = _request->get_requestPath();
 
-	if (!_finalPath.empty() && _finalPath.string()[0] == '/')
-		_finalPath = _finalPath.string().substr(1);
+	try {
+		_finalPath = _request->get_requestPath();
 
-	_finalPath = _fileAccess.isFilePermissioned( _finalPath, return_code, port, _request->get_requestMethod(), _request->get_host());
-	if (return_code == 301)
-		buildResponse(static_cast<int>(return_code), redirect(_fileAccess.get_return()), false);
-	else if (return_code) {
-		_body = get_error_body(return_code, "Not Found.");
-		buildResponse(static_cast<int>(return_code), "Not Found", false);
+		if (!_finalPath.empty() && _finalPath.string()[0] == '/')
+			_finalPath = _finalPath.string().substr(1);
+
+		if (!_request->isValid()) {
+			// only select the server, for its error pages: e.g. ".." must not reach path resolution
+			_fileAccess.swap_to_right_server_config(_finalPath, port, _request->get_host());
+			_body = get_error_body(static_cast<int>(statusCode::BAD_REQUEST), "Bad Request.");
+			buildResponse(static_cast<int>(statusCode::BAD_REQUEST), "Bad Request", false);
+		}
+		else {
+			_finalPath = _fileAccess.isFilePermissioned( _finalPath, return_code, port, _request->get_requestMethod(), _request->get_host());
+			if (return_code == 301)
+				buildResponse(static_cast<int>(return_code), redirect(_fileAccess.get_return()), false);
+			else if (return_code) {
+				_body = get_error_body(return_code, "Not Found.");
+				buildResponse(static_cast<int>(return_code), "Not Found", false);
+			}
+			else
+				handleRequest();
+		}
 	}
-	else
-		handleRequest();
+	catch (const std::exception &e) { // e.g. std::filesystem ENAMETOOLONG on an over-long path segment
+		_log->logError(e.what());
+		_body = get_error_body(static_cast<int>(statusCode::INTERNAL_SERVER_ERROR), "Internal Server Error.");
+		buildResponse(static_cast<int>(statusCode::INTERNAL_SERVER_ERROR), "Internal Server Error", false);
+	}
 	#ifdef DEBUG
 	printResponse();
 	#endif
@@ -94,11 +110,6 @@ std::string	Response::get_error_body(int error_code, std::string error_descripti
 
 void	Response::handleRequest()
 {
-	if (_request && !_request->isValid()) {
-		_body = get_error_body(static_cast<int>(statusCode::BAD_REQUEST), "Bad Request.");
-		buildResponse(static_cast<int>(statusCode::BAD_REQUEST), "Bad Request");
-		return;
-	}
 	std::string request_method = _request->get_requestMethod();
 	try {
 		if (request_method == "GET" && _fileAccess.allowedMethod("GET"))
@@ -150,6 +161,12 @@ bool	Response::handleGetRequest()
 				return true;
 			}
 		}
+		else if (!_fileAccess.isInCgiBin(_finalPath))
+		{
+			_body = get_error_body(static_cast<int>(statusCode::FORBIDDEN), "Forbidden.");
+			buildResponse(static_cast<int>(statusCode::FORBIDDEN), "Forbidden", false);
+			return false;
+		}
 		else
 		{
 			_cgi = std::make_shared<CGI>(_request, _finalPath, interpreters.at(_finalPath.extension()), _log);
@@ -179,11 +196,13 @@ bool	Response::handlePostRequest()
 	std::string requestContentType = _request->get_contentType();
 	bool isCGI = false;
 
-	if (!_finalPath.empty() && _finalPath.string()[0] == '/')
-		_finalPath = _finalPath.string().substr(1);
-
 	if (_finalPath.has_extension()) {
 		if (interpreters.find(_finalPath.extension()) != interpreters.end()) {
+			if (!_fileAccess.isInCgiBin(_finalPath)) {
+				_body = get_error_body(static_cast<int>(statusCode::FORBIDDEN), "Forbidden.");
+				buildResponse(static_cast<int>(statusCode::FORBIDDEN), "Forbidden", false);
+				return false;
+			}
 			isCGI = true;
 			_cgi = std::make_shared<CGI>(_request, _finalPath, interpreters.at(_finalPath.extension()), _log);
 			if (_cgi->isComplete()) {
@@ -200,6 +219,12 @@ bool	Response::handlePostRequest()
 		}
 	}
 	if (requestContentType == "multipart/form-data") {
+		// an upload into cgi-bin would become a runnable script
+		if (!std::filesystem::is_directory(_finalPath) || _fileAccess.isInCgiBin(_finalPath)) {
+			_body = get_error_body(static_cast<int>(statusCode::FORBIDDEN), "Forbidden.");
+			buildResponse(static_cast<int>(statusCode::FORBIDDEN), "Forbidden", false);
+			return false;
+		}
 		handle_multipart();
 		return true;
 	}
@@ -267,8 +292,20 @@ void	Response::handle_multipart()
 		if (contentType == std::string::npos)
 			continue;
 
-		filename = extract_filename(headers);
-		status = write_file(      _finalPath.string() + "/" + filename, content, append);
+		filename = std::filesystem::path(extract_filename(headers)).filename().string();
+		if (filename.empty() || filename == "." || filename == "..") {
+			status = statusCode::BAD_REQUEST;
+			_body = get_error_body(static_cast<int>(status), "Bad Request.");
+			break;
+		}
+		std::string dest = _finalPath.string() + "/" + filename;
+		// ofstream follows symlinks, so a link here could redirect the write into cgi-bin or out of the root
+		if (std::filesystem::is_symlink(dest)) {
+			status = statusCode::FORBIDDEN;
+			_body = get_error_body(static_cast<int>(status), "Forbidden.");
+			break;
+		}
+		status = write_file(dest, content, append);
 		if (status != statusCode::OK)
 			break;
 		append = true;
@@ -337,9 +374,19 @@ int	Response::continue_cgi()
 		buildResponse(static_cast<int>(statusCode::OK), "OK", true);
 		return (1);
 	}
-	if (_cgi->get_pollfdWrite().revents & POLLOUT && _cgi->writeCGIfd())
-		;
-	else if (_cgi->get_pollfdRead().revents & POLLIN || _cgi->get_pollfdRead().revents == POLLHUP || _cgi->get_pollfdRead().revents == POLLNVAL) {
+	// a CGI that closed stdin only raises POLLERR: the write then fails and the request gets 500
+	if (_cgi->get_pollfdWrite().revents & (POLLOUT | POLLERR | POLLHUP)) {
+		int result = _cgi->writeCGIfd();
+		if (result == 2) {
+			_cgi.reset();
+			_body = get_error_body(static_cast<int>(statusCode::INTERNAL_SERVER_ERROR), "Internal Server Error.");
+			buildResponse(static_cast<int>(statusCode::INTERNAL_SERVER_ERROR), "Internal Server Error", false);
+			return (1);
+		}
+		if (result == 1)
+			return (0);
+	}
+	if (_cgi->get_pollfdRead().revents & POLLIN || _cgi->get_pollfdRead().revents == POLLHUP || _cgi->get_pollfdRead().revents == POLLNVAL) {
 		if (_cgi->readCGIfd()) {
 			std::cerr << "cgi reading error" << std::endl;
 			_body = get_error_body(static_cast<int>(statusCode::INTERNAL_SERVER_ERROR), "Internal Server Error.");

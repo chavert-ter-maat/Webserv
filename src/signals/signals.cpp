@@ -21,4 +21,5 @@ void initSignals()
 {
 	signal(SIGINT, sigIntHandler);
 	signal(SIGQUIT, sigQuitHandler);
+	signal(SIGPIPE, SIG_IGN);
 }
