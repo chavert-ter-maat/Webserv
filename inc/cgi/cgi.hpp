@@ -45,7 +45,7 @@ private:
 	size_t						_contentLength;
 	size_t						_bytesWritten;
 	bool						_complete;
-	pid_t						_pid;
+	pid_t						_pid = 0;
 	pollfd						_pollfdRead;
 	pollfd						_pollfdWrite;
 

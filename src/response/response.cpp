@@ -367,9 +367,18 @@ int	Response::continue_cgi()
 		buildResponse(static_cast<int>(statusCode::OK), "OK", true);
 		return (1);
 	}
-	if (_cgi->get_pollfdWrite().revents & POLLOUT && _cgi->writeCGIfd())
-		;
-	else if (_cgi->get_pollfdRead().revents & POLLIN || _cgi->get_pollfdRead().revents == POLLHUP || _cgi->get_pollfdRead().revents == POLLNVAL) {
+	if (_cgi->get_pollfdWrite().revents & POLLOUT) {
+		int result = _cgi->writeCGIfd();
+		if (result == 2) {
+			_cgi.reset();
+			_body = get_error_body(static_cast<int>(statusCode::INTERNAL_SERVER_ERROR), "Internal Server Error.");
+			buildResponse(static_cast<int>(statusCode::INTERNAL_SERVER_ERROR), "Internal Server Error", false);
+			return (1);
+		}
+		if (result == 1)
+			return (0);
+	}
+	if (_cgi->get_pollfdRead().revents & POLLIN || _cgi->get_pollfdRead().revents == POLLHUP || _cgi->get_pollfdRead().revents == POLLNVAL) {
 		if (_cgi->readCGIfd()) {
 			std::cerr << "cgi reading error" << std::endl;
 			_body = get_error_body(static_cast<int>(statusCode::INTERNAL_SERVER_ERROR), "Internal Server Error.");

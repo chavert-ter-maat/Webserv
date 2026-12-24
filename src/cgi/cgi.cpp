@@ -25,7 +25,7 @@ CGI::CGI() :
 
 CGI::CGI(const std::shared_ptr<Request> &request, const std::filesystem::path &scriptPath, const std::string &interpreter, std::shared_ptr<Log> log) :
 	_log(log), _request(request), _scriptPath(scriptPath), _path(scriptPath), _script(""), _interpreter(interpreter), _result(""),
-	_contentLength(0), _complete(false), _pid(0)
+	_contentLength(0), _complete(false)
 {
 	_pollfdRead.fd = -1;
 	_pollfdWrite.fd = -1;
@@ -263,7 +263,8 @@ int	CGI::writeCGIfd()
 	if (bytes_written < 0)
 	{
 		close(_pollfdWrite.fd);
-		kill(_pid, SIGKILL);
+		if (_pollfdRead.fd != -1)
+			close(_pollfdRead.fd);
 		_pollfdRead.fd = -1;
 		_pollfdWrite.fd = -1;
 		_log->logError("Failed to write to pipe");
