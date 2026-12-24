@@ -25,15 +25,23 @@ Response::Response(std::shared_ptr<Request> request, std::list<ServerStruct> *co
 		if (!_finalPath.empty() && _finalPath.string()[0] == '/')
 			_finalPath = _finalPath.string().substr(1);
 
-		_finalPath = _fileAccess.isFilePermissioned( _finalPath, return_code, port, _request->get_requestMethod(), _request->get_host());
-		if (return_code == 301)
-			buildResponse(static_cast<int>(return_code), redirect(_fileAccess.get_return()), false);
-		else if (return_code) {
-			_body = get_error_body(return_code, "Not Found.");
-			buildResponse(static_cast<int>(return_code), "Not Found", false);
+		if (!_request->isValid()) {
+			// only select the server, for its error pages: e.g. ".." must not reach path resolution
+			_fileAccess.swap_to_right_server_config(_finalPath, port, _request->get_host());
+			_body = get_error_body(static_cast<int>(statusCode::BAD_REQUEST), "Bad Request.");
+			buildResponse(static_cast<int>(statusCode::BAD_REQUEST), "Bad Request", false);
 		}
-		else
-			handleRequest();
+		else {
+			_finalPath = _fileAccess.isFilePermissioned( _finalPath, return_code, port, _request->get_requestMethod(), _request->get_host());
+			if (return_code == 301)
+				buildResponse(static_cast<int>(return_code), redirect(_fileAccess.get_return()), false);
+			else if (return_code) {
+				_body = get_error_body(return_code, "Not Found.");
+				buildResponse(static_cast<int>(return_code), "Not Found", false);
+			}
+			else
+				handleRequest();
+		}
 	}
 	catch (const std::exception &e) { // e.g. std::filesystem ENAMETOOLONG on an over-long path segment
 		_log->logError(e.what());
@@ -102,11 +110,6 @@ std::string	Response::get_error_body(int error_code, std::string error_descripti
 
 void	Response::handleRequest()
 {
-	if (_request && !_request->isValid()) {
-		_body = get_error_body(static_cast<int>(statusCode::BAD_REQUEST), "Bad Request.");
-		buildResponse(static_cast<int>(statusCode::BAD_REQUEST), "Bad Request");
-		return;
-	}
 	std::string request_method = _request->get_requestMethod();
 	try {
 		if (request_method == "GET" && _fileAccess.allowedMethod("GET"))
@@ -192,9 +195,6 @@ bool	Response::handlePostRequest()
 	std::string requestBody = _request->get_body();
 	std::string requestContentType = _request->get_contentType();
 	bool isCGI = false;
-
-	if (!_finalPath.empty() && _finalPath.string()[0] == '/')
-		_finalPath = _finalPath.string().substr(1);
 
 	if (_finalPath.has_extension()) {
 		if (interpreters.find(_finalPath.extension()) != interpreters.end()) {
@@ -298,7 +298,14 @@ void	Response::handle_multipart()
 			_body = get_error_body(static_cast<int>(status), "Bad Request.");
 			break;
 		}
-		status = write_file(      _finalPath.string() + "/" + filename, content, append);
+		std::string dest = _finalPath.string() + "/" + filename;
+		// ofstream follows symlinks, so a link here could redirect the write into cgi-bin or out of the root
+		if (std::filesystem::is_symlink(dest)) {
+			status = statusCode::FORBIDDEN;
+			_body = get_error_body(static_cast<int>(status), "Forbidden.");
+			break;
+		}
+		status = write_file(dest, content, append);
 		if (status != statusCode::OK)
 			break;
 		append = true;
@@ -367,7 +374,8 @@ int	Response::continue_cgi()
 		buildResponse(static_cast<int>(statusCode::OK), "OK", true);
 		return (1);
 	}
-	if (_cgi->get_pollfdWrite().revents & POLLOUT) {
+	// a CGI that closed stdin only raises POLLERR: the write then fails and the request gets 500
+	if (_cgi->get_pollfdWrite().revents & (POLLOUT | POLLERR | POLLHUP)) {
 		int result = _cgi->writeCGIfd();
 		if (result == 2) {
 			_cgi.reset();
