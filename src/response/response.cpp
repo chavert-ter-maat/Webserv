@@ -18,20 +18,28 @@ Response::Response(std::shared_ptr<Request> request, std::list<ServerStruct> *co
 	_fileAccess(config), _finalPath(""), _cgi(nullptr), _complete(false), _port(port)
 {
 	int return_code = 0;
-	_finalPath = _request->get_requestPath();
 
-	if (!_finalPath.empty() && _finalPath.string()[0] == '/')
-		_finalPath = _finalPath.string().substr(1);
+	try {
+		_finalPath = _request->get_requestPath();
 
-	_finalPath = _fileAccess.isFilePermissioned( _finalPath, return_code, port, _request->get_requestMethod(), _request->get_host());
-	if (return_code == 301)
-		buildResponse(static_cast<int>(return_code), redirect(_fileAccess.get_return()), false);
-	else if (return_code) {
-		_body = get_error_body(return_code, "Not Found.");
-		buildResponse(static_cast<int>(return_code), "Not Found", false);
+		if (!_finalPath.empty() && _finalPath.string()[0] == '/')
+			_finalPath = _finalPath.string().substr(1);
+
+		_finalPath = _fileAccess.isFilePermissioned( _finalPath, return_code, port, _request->get_requestMethod(), _request->get_host());
+		if (return_code == 301)
+			buildResponse(static_cast<int>(return_code), redirect(_fileAccess.get_return()), false);
+		else if (return_code) {
+			_body = get_error_body(return_code, "Not Found.");
+			buildResponse(static_cast<int>(return_code), "Not Found", false);
+		}
+		else
+			handleRequest();
 	}
-	else
-		handleRequest();
+	catch (const std::exception &e) { // e.g. std::filesystem ENAMETOOLONG on an over-long path segment
+		_log->logError(e.what());
+		_body = get_error_body(static_cast<int>(statusCode::INTERNAL_SERVER_ERROR), "Internal Server Error.");
+		buildResponse(static_cast<int>(statusCode::INTERNAL_SERVER_ERROR), "Internal Server Error", false);
+	}
 	#ifdef DEBUG
 	printResponse();
 	#endif
@@ -150,6 +158,12 @@ bool	Response::handleGetRequest()
 				return true;
 			}
 		}
+		else if (!_fileAccess.isInCgiBin(_finalPath))
+		{
+			_body = get_error_body(static_cast<int>(statusCode::FORBIDDEN), "Forbidden.");
+			buildResponse(static_cast<int>(statusCode::FORBIDDEN), "Forbidden", false);
+			return false;
+		}
 		else
 		{
 			_cgi = std::make_shared<CGI>(_request, _finalPath, interpreters.at(_finalPath.extension()), _log);
@@ -184,6 +198,11 @@ bool	Response::handlePostRequest()
 
 	if (_finalPath.has_extension()) {
 		if (interpreters.find(_finalPath.extension()) != interpreters.end()) {
+			if (!_fileAccess.isInCgiBin(_finalPath)) {
+				_body = get_error_body(static_cast<int>(statusCode::FORBIDDEN), "Forbidden.");
+				buildResponse(static_cast<int>(statusCode::FORBIDDEN), "Forbidden", false);
+				return false;
+			}
 			isCGI = true;
 			_cgi = std::make_shared<CGI>(_request, _finalPath, interpreters.at(_finalPath.extension()), _log);
 			if (_cgi->isComplete()) {
@@ -200,6 +219,12 @@ bool	Response::handlePostRequest()
 		}
 	}
 	if (requestContentType == "multipart/form-data") {
+		// an upload into cgi-bin would become a runnable script
+		if (!std::filesystem::is_directory(_finalPath) || _fileAccess.isInCgiBin(_finalPath)) {
+			_body = get_error_body(static_cast<int>(statusCode::FORBIDDEN), "Forbidden.");
+			buildResponse(static_cast<int>(statusCode::FORBIDDEN), "Forbidden", false);
+			return false;
+		}
 		handle_multipart();
 		return true;
 	}
@@ -267,7 +292,12 @@ void	Response::handle_multipart()
 		if (contentType == std::string::npos)
 			continue;
 
-		filename = extract_filename(headers);
+		filename = std::filesystem::path(extract_filename(headers)).filename().string();
+		if (filename.empty() || filename == "." || filename == "..") {
+			status = statusCode::BAD_REQUEST;
+			_body = get_error_body(static_cast<int>(status), "Bad Request.");
+			break;
+		}
 		status = write_file(      _finalPath.string() + "/" + filename, content, append);
 		if (status != statusCode::OK)
 			break;

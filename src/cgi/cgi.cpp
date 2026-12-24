@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <unistd.h>
 #include <signal.h>
+#include <stdexcept>
 
 
 CGI::CGI() :
@@ -76,8 +77,10 @@ void CGI::swap(CGI &lhs)
 CGI::~CGI() {
 	int	status;
 	
-	if (!waitpid(_pid, &status, WNOHANG))
+	if (_pid > 0 && waitpid(_pid, &status, WNOHANG) == 0) {
 		kill(_pid, SIGKILL);
+		waitpid(_pid, &status, 0);
+	}
 	if (_pollfdRead.fd != -1)
 		close(_pollfdRead.fd);
 	if (_pollfdWrite.fd != -1)
@@ -154,9 +157,15 @@ void CGI::executeScript()
 	}
 	envp.push_back(nullptr);
 
-    if (pipe(pipeServertoCGI) == -1 || pipe(pipeCGItoServer) == -1) {
+    if (pipe(pipeServertoCGI) == -1) {
 		_log->logError("Failed to create pipe");
-		return;
+		throw std::runtime_error("Failed to create pipe");
+	}
+	if (pipe(pipeCGItoServer) == -1) {
+		close(pipeServertoCGI[READ]);
+		close(pipeServertoCGI[WRITE]);
+		_log->logError("Failed to create pipe");
+		throw std::runtime_error("Failed to create pipe");
 	}
 	_bytesWritten = 0;
 
@@ -167,10 +176,11 @@ void CGI::executeScript()
 		close(pipeCGItoServer[READ]);
 		close(pipeCGItoServer[WRITE]);
         _log->logError("Fork Failed.");
-		return;
+		throw std::runtime_error("Fork failed");
     }
 
 	if (_pid == 0) {// Child process
+		signal(SIGPIPE, SIG_DFL); // execve keeps the server's SIG_IGN otherwise
 		chdir(_path.remove_filename().c_str());
 		close(pipeServertoCGI[WRITE]);
 		close(pipeCGItoServer[READ]);

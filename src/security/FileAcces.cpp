@@ -121,31 +121,23 @@ int	get_match_type(std::string first_content_part)
 		return (MATCH_TYPE_UNSPECIFIED);
 }
 
+static bool	is_inside(const std::filesystem::path &path, const std::filesystem::path &dir)
+{
+	std::filesystem::path	relative;
+
+	relative = std::filesystem::weakly_canonical(path).lexically_relative(std::filesystem::weakly_canonical(dir));
+	return (!relative.empty() && *relative.begin() != "..");
+}
+
+// only the location root counts: the server root would let /uploads reach every file in html
 bool			FileAccess::is_deleteable(std::filesystem::path to_delete)
 {
-	std::filesystem::path root;
-	std::filesystem::path current_root;
+	return (!to_delete.empty() && std::filesystem::exists(to_delete) && is_inside(to_delete, _currentRoot));
+}
 
-	root = _root;
-	current_root = _currentRoot;
-	if (to_delete == "")
-		return (false);
-	root = std::filesystem::absolute(root);
-	current_root = std::filesystem::absolute(current_root);
-	to_delete = std::filesystem::absolute(to_delete);
-	if (!std::filesystem::exists(to_delete))
-		return false;
-	to_delete = std::filesystem::canonical(to_delete);
-	if (!std::filesystem::exists(current_root))
-	{
-		current_root = std::filesystem::canonical(current_root);
-		if (to_delete.string().find(current_root.string()) == 0 && to_delete.string().find(current_root.string()) == 0)
-			return true;
-	}
-	root = std::filesystem::canonical(root);
-	if (to_delete.string().find(root.string()) == 0 && to_delete.string().find(root.string()) == 0)
-		return true;
-	return false;
+bool			FileAccess::isInCgiBin(const std::filesystem::path &path) const
+{
+	return (is_inside(path, _root / "cgi-bin"));
 }
 
 bool	method_in_location(ConfigContent *current, ConfigContent *parent, std::string method)
@@ -220,6 +212,7 @@ std::string	FileAccess::swap_out_root(std::string uri, ConfigContent *location_c
 
 	if (location_config->childs && !((LocationStruct *)location_config->childs)->root.content_list.empty())
 		root = ((LocationStruct *)location_config->childs)->root.content_list.back();
+	_currentRoot = root;
 	root_swapped_path = root;
 	if (!uri.empty())
 	{

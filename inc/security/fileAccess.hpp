@@ -39,6 +39,7 @@ class	FileAccess
 	std::string				swap_out_root(std::string uri, ConfigContent *location_config, std::string root);
 	std::filesystem::path 	uri_is_directory(std::string uri, ConfigContent *location_config, int &return_code);
 	bool					is_deleteable(std::filesystem::path to_delete);
+	bool					isInCgiBin(const std::filesystem::path &path) const;
 	std::string				get_return(void);
 };
 
